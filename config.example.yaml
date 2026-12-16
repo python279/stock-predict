@@ -282,7 +282,7 @@ content_filter:
 # 美股和 A 股行业行情。A 股代码使用腾讯日线代码与东财 secid 的组合。
 markets:
   enabled: true
-  historical_days: 90
+  historical_days: 260
   timeout_seconds: 20
   retry_attempts: 2
   retry_delay_seconds: 2
@@ -357,6 +357,13 @@ markets:
       provider: "yahoo"
       market: "US"
       sector: "risk"
+    - name: "上证指数"
+      symbol: "000001"
+      tencent_symbol: "sh000001"
+      secid: "1.000001"
+      provider: "eastmoney"
+      market: "CN"
+      sector: "broad"
     - name: "沪深300"
       symbol: "000300"
       tencent_symbol: "sh000300"
@@ -364,6 +371,13 @@ markets:
       provider: "eastmoney"
       market: "CN"
       sector: "broad"
+    - name: "创业板指"
+      symbol: "399006"
+      tencent_symbol: "sz399006"
+      secid: "0.399006"
+      provider: "eastmoney"
+      market: "CN"
+      sector: "tech"
     - name: "科创50"
       symbol: "000688"
       tencent_symbol: "sh000688"
@@ -436,6 +450,48 @@ macro:
       unit: "USD"
       interpretation: "TIPS市场价格走势；是通胀/实际利率综合定价代理，不是官方CPI同比"
 
+# A股大跌后五问：回撤、融资余额、盈利（默认缺失）、估值/股债差、外冲
+ashare_crash_assessment:
+  enabled: true
+  timeout_seconds: 20
+  retry_attempts: 2
+  retry_delay_seconds: 3
+  margin_lookback_days: 260
+  cache_dir: "data/ashare_crash_cache"
+  margin_url: "https://datacenter-web.eastmoney.com/api/data/v1/get"
+  danjuan_url: "https://danjuanfunds.com/djapi/index_eva/dj"
+  index_symbols:
+    shanghai: "000001"
+    csi300: "000300"
+    chinext: "399006"
+    star50: "000688"
+  valuation_indices:
+    - name: "沪深300"
+      symbol: "000300"
+      danjuan_code: "SH000300"
+      role: "broad"
+    - name: "创业板"
+      symbol: "399006"
+      danjuan_code: "SZ399006"
+      role: "growth"
+    - name: "科创50"
+      symbol: "000688"
+      danjuan_code: "SH000688"
+      role: "star"
+  thresholds:
+    broad_drawdown_full_pct: -15.0
+    broad_drawdown_half_pct: -7.5
+    growth_drawdown_full_pct: -35.0
+    growth_drawdown_half_pct: -17.5
+    margin_peak_drawdown_full_pct: -15.0
+    margin_peak_drawdown_half_pct: -8.0
+    margin_accel_5d_pct: 3.0
+    pe_percentile_cheap: 0.40
+    erp_proxy_thick: 0.03
+    vix_elevated: 25.0
+    storage_5d_weak_pct: -5.0
+    rate_20d_hawkish_pts: 0.15
+
 # 黄金脆弱性信号：金价过热/高位 × 实际利率、名义利率、政策利率预期、美元、TIP 的20日逆风
 gold_signals:
   enabled: true
@@ -449,6 +505,36 @@ gold_signals:
     elevated_ma60_deviation_pct: 5.0
     overheat_change_20d_pct: 10.0
     overheat_ma60_deviation_pct: 8.0
+
+# 美联储加息预期与FOMC时点提醒：公开来源（纽约联储EFFR、美联储日历、各月联邦基金期货、FRED点阵）
+# 隐含概率为期货代理估算，不是CME FedWatch官方概率；单源失败使用缓存/标注缺失
+fed_rate_outlook:
+  enabled: true
+  timeout_seconds: 20
+  retry_attempts: 2
+  retry_delay_seconds: 3
+  futures_months_ahead: 12
+  max_path_meetings: 6
+  news_limit: 8
+  cache_dir: "data/fed_outlook_cache"
+  # 日历页抓取失败时的决议日（会议第二天）；带 sep: true 表示含点阵图
+  fomc_fallback_dates:
+    - {date: "2027-01-27", sep: false}
+    - {date: "2027-03-17", sep: true}
+    - {date: "2027-04-28", sep: false}
+    - {date: "2027-06-09", sep: true}
+    - {date: "2027-07-28", sep: false}
+    - {date: "2027-09-15", sep: true}
+    - {date: "2027-10-27", sep: false}
+    - {date: "2027-11-17", sep: true}
+  thresholds:
+    hike_lean_prob: 0.60
+    hold_lean_max_prob: 0.25
+    min_remaining_days: 7
+    alert_urgent_days: 1
+    alert_high_days: 3
+    alert_medium_days: 7
+    alert_notice_days: 14
 
 # 默认用权威新闻与市场相对强弱生成行业情绪摘要。
 # 股吧抓取为可选功能，请确认数据源条款后才启用并配置代码。

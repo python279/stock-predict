@@ -86,8 +86,10 @@ class DataStorage:
         market_data: Dict[str, Any],
         sentiment_data: Dict[str, Any],
         disclosure_data: Optional[Dict[str, Any]] = None,
+        ashare_crash_assessment: Optional[Dict[str, Any]] = None,
+        fed_rate_outlook: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """保存市场、舆情及官方财务披露快照，供审计和后续扩展使用。"""
+        """保存市场、舆情、官方披露、A 股五问与美联储利率预期快照。"""
         try:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             filepath = os.path.join(self.market_cache_dir, f"market_{timestamp}.json")
@@ -98,6 +100,8 @@ class DataStorage:
                         'market_data': market_data,
                         'sentiment_data': sentiment_data,
                         'disclosure_data': disclosure_data or {},
+                        'ashare_crash_assessment': ashare_crash_assessment or {},
+                        'fed_rate_outlook': fed_rate_outlook or {},
                     },
                     file,
                     ensure_ascii=False,
@@ -239,7 +243,11 @@ class DataStorage:
                 f"市场行情 {analysis_result.get('market_items_count', 0)} 项；"
                 f"宏观指标 {analysis_result.get('macro_items_count', 0)} 项；"
                 f"OGE披露 {analysis_result.get('disclosure_filings_count', 0)} 份；"
-                f"已解析交易 {analysis_result.get('disclosure_transactions_count', 0)} 笔\n\n"
+                f"已解析交易 {analysis_result.get('disclosure_transactions_count', 0)} 笔；"
+                f"A股五问 "
+                f"{analysis_result.get('ashare_crash_total_score', 'N/A')}/5；"
+                f"下次FOMC "
+                f"{((analysis_result.get('fed_rate_outlook') or {}).get('next_meeting') or {}).get('decision_date', 'N/A')}\n\n"
             )
             file.write(mobile_analysis.strip())
             file.write("\n")

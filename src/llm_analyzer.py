@@ -91,6 +91,8 @@ class LLMAnalyzer:
         sentiment_data: Dict[str, Any] = None,
         macro_data: Dict[str, Any] = None,
         disclosure_data: Dict[str, Any] = None,
+        ashare_crash_assessment: Dict[str, Any] = None,
+        fed_rate_outlook: Dict[str, Any] = None,
     ) -> Dict[str, Any]:
         """
         分析新闻文章
@@ -104,6 +106,8 @@ class LLMAnalyzer:
             sentiment_data: 按行业聚合的新闻/舆情摘要
             macro_data: 财政债务、货币供应、通胀与利率预期相关宏观输入
             disclosure_data: 特朗普 OGE 官方交易与年度持仓披露
+            ashare_crash_assessment: A股大跌后五问评分结果
+            fed_rate_outlook: 美联储加息预期、会议时点与情景输入
 
         Returns:
             分析结果字典
@@ -122,6 +126,8 @@ class LLMAnalyzer:
                 sentiment_data or {},
                 macro_data or {},
                 disclosure_data or {},
+                ashare_crash_assessment or {},
+                fed_rate_outlook or {},
             )
 
             # 构建 system / user 两段提示词
@@ -160,6 +166,11 @@ class LLMAnalyzer:
                 'disclosure_transactions_count': len(disclosure_transactions),
                 'disclosure_holdings_count': len(disclosure_holdings),
                 'disclosure_data': disclosure_data or {},
+                'ashare_crash_assessment': ashare_crash_assessment or {},
+                'ashare_crash_total_score': (
+                    ashare_crash_assessment or {}
+                ).get('total_score'),
+                'fed_rate_outlook': fed_rate_outlook or {},
                 'sentiment_data': sentiment_data or {},
                 'regions_covered': self._get_regions(articles),
                 'analysis': analysis_text,
@@ -186,6 +197,8 @@ class LLMAnalyzer:
         sentiment_data: Dict[str, Any] = None,
         macro_data: Dict[str, Any] = None,
         disclosure_data: Dict[str, Any] = None,
+        ashare_crash_assessment: Dict[str, Any] = None,
+        fed_rate_outlook: Dict[str, Any] = None,
     ) -> str:
         """
         准备新闻摘要，包含今日新闻和历史新闻，每条均标注日期
@@ -198,6 +211,8 @@ class LLMAnalyzer:
             sentiment_data: 按行业聚合的新闻/舆情摘要
             macro_data: 财政债务、货币供应、通胀与利率预期相关宏观输入
             disclosure_data: 特朗普 OGE 官方交易与年度持仓披露
+            ashare_crash_assessment: A股大跌后五问评分结果
+            fed_rate_outlook: 美联储加息预期、会议时点与情景输入
 
         Returns:
             带日期标注的完整新闻摘要文本
@@ -545,16 +560,17 @@ class LLMAnalyzer:
                 "不得把过期收盘数据表述为盘中实时行情。"
             )
             summary_parts.append(
-                "\n| 市场 | 行业 | 标的 | 数据日期 | 收盘价 | 1日 | 5日 | 20日 | 20日回撤 | 波动率 | 量能比 | 趋势 | 风险等级 |"
+                "\n| 市场 | 行业 | 标的 | 数据日期 | 收盘价 | 1日 | 5日 | 20日 | 20日回撤 | "
+                "252日高点回撤 | 波动率 | 量能比 | 趋势 | 风险等级 |"
             )
             summary_parts.append(
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
             )
             for item in market_data.get('items', []):
                 summary_parts.append(
                     "| {market} | {sector} | {name} | {date} | {price} | {chg1} | "
-                    "{chg5} | {chg20} | {drawdown} | {volatility} | {volume_ratio} | "
-                    "{trend} | {risk_level} |".format(
+                    "{chg5} | {chg20} | {drawdown} | {drawdown252} | {volatility} | "
+                    "{volume_ratio} | {trend} | {risk_level} |".format(
                         market=item.get('market', ''),
                         sector=item.get('sector', ''),
                         name=item.get('name', ''),
@@ -564,6 +580,9 @@ class LLMAnalyzer:
                         chg5=self._format_pct(item.get('change_5d_pct')),
                         chg20=self._format_pct(item.get('change_20d_pct')),
                         drawdown=self._format_pct(item.get('drawdown_20d_pct')),
+                        drawdown252=self._format_pct(
+                            item.get('drawdown_from_high_252d_pct')
+                        ),
                         volatility=self._format_pct(item.get('volatility_20d_pct')),
                         volume_ratio=self._format_number(item.get('volume_ratio_20d')),
                         trend=item.get('trend_signal', '未知'),
@@ -574,6 +593,23 @@ class LLMAnalyzer:
                 summary_parts.append(
                     "\n> 部分市场数据抓取失败：" + "；".join(market_data['errors'][:5])
                 )
+
+        # ── A股大跌后五问评分 ──────────────────────────────────────
+        if ashare_crash_assessment and (
+            ashare_crash_assessment.get('conditions')
+            or ashare_crash_assessment.get('errors')
+        ):
+            summary_parts.append(
+                self._format_ashare_crash_assessment(ashare_crash_assessment)
+            )
+
+        # ── 美联储加息预期与 FOMC 时点 ──────────────────────────────
+        if fed_rate_outlook and (
+            fed_rate_outlook.get('next_meeting')
+            or fed_rate_outlook.get('path')
+            or fed_rate_outlook.get('missing')
+        ):
+            summary_parts.append(self._format_fed_rate_outlook(fed_rate_outlook))
 
         # ── 行业舆情摘要 ───────────────────────────────────────────
         if sentiment_data and sentiment_data.get('items'):
@@ -610,6 +646,249 @@ class LLMAnalyzer:
             return "N/A"
         try:
             return f"{float(value):.2f}"
+        except (TypeError, ValueError):
+            return str(value)
+
+    @classmethod
+    def _format_ashare_crash_assessment(cls, assessment: Dict[str, Any]) -> str:
+        """把 A 股大跌五问评分格式化为输入块。"""
+        interpretation = assessment.get('interpretation') or {}
+        lines = [
+            "\n\n# 【A股大跌后五问评分】",
+            "> 程序规则评分，衡量赔率改善程度，不是底部确认或满仓信号。"
+            "大跌≠便宜；便宜≠马上涨；马上涨≠长期赚钱。"
+            "推荐标的只能选自下方候选清单（本轮已采集行情）。",
+            "\n总分：**{total}/{max_score}**；解读：{label}；操作倾向：{bias}。".format(
+                total=assessment.get('total_score', 0),
+                max_score=assessment.get('max_score', 5),
+                label=interpretation.get('label', '未知'),
+                bias=assessment.get('action_bias')
+                or interpretation.get('action_bias', ''),
+            ),
+            interpretation.get('summary', ''),
+            "\n| 条件 | 分数 | 状态 | 依据 | 证据 | 缺失项 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for condition in assessment.get('conditions') or []:
+            lines.append(
+                "| {name} | {score}/{max_score} | {status} | {reason} | {evidence} | "
+                "{missing} |".format(
+                    name=cls._prompt_cell(condition.get('name')),
+                    score=condition.get('score', 0),
+                    max_score=condition.get('max_score', 1),
+                    status=cls._prompt_cell(condition.get('status')),
+                    reason=cls._prompt_cell(condition.get('reason'), 80),
+                    evidence=cls._prompt_cell(
+                        "；".join(condition.get('evidence') or []) or "无",
+                        120,
+                    ),
+                    missing=cls._prompt_cell(
+                        "；".join(condition.get('missing') or []) or "无",
+                        60,
+                    ),
+                )
+            )
+        if assessment.get('candidates'):
+            lines.append(
+                "\n| 候选标的 | 角色 | 数据日期 | 收盘价 | 5日 | 252日高点回撤 | "
+                "PE | PE分位 | 备注 |"
+            )
+            lines.append(
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            )
+            for item in assessment['candidates'][:8]:
+                lines.append(
+                    "| {name} | {role} | {date} | {price} | {chg5} | {dd} | "
+                    "{pe} | {pe_pct} | {note} |".format(
+                        name=cls._prompt_cell(item.get('name')),
+                        role=cls._prompt_cell(item.get('role')),
+                        date=cls._prompt_cell(item.get('price_date')),
+                        price=cls._format_number(item.get('price')),
+                        chg5=cls._format_pct(item.get('change_5d_pct')),
+                        dd=cls._format_pct(
+                            item.get('drawdown_from_high_252d_pct')
+                        ),
+                        pe=cls._format_number(item.get('pe')),
+                        pe_pct=cls._format_pct(
+                            (
+                                None
+                                if item.get('pe_percentile') is None
+                                else float(item['pe_percentile']) * 100
+                            )
+                        ),
+                        note=cls._prompt_cell(item.get('note'), 60),
+                    )
+                )
+        if assessment.get('principles'):
+            lines.append("三原则：" + "；".join(assessment['principles']))
+        if assessment.get('scope_note'):
+            lines.append(assessment['scope_note'])
+        if assessment.get('errors'):
+            lines.append(
+                "> 采集提示：" + "；".join(assessment.get('errors', [])[:5])
+            )
+        if assessment.get('stale_cache'):
+            lines.append("> 本轮使用了缓存输入，请在报告中注明。")
+        return "\n".join(lines)
+
+    @classmethod
+    def _format_fed_rate_outlook(cls, outlook: Dict[str, Any]) -> str:
+        """把美联储加息预期、会议时点与情景矩阵格式化为输入块。"""
+        policy = outlook.get('policy_rate') or {}
+        next_meeting = outlook.get('next_meeting') or {}
+        lean = outlook.get('lean') or {}
+        lines = [
+            "\n\n# 【美联储加息预期与FOMC时点】",
+            "> 隐含概率由月度联邦基金期货推导，是代理估算，不是 CME FedWatch 官方概率；"
+            "情景矩阵是历史常见传导方向，不是价格预测，必须结合已定价程度调整。"
+            "引用时必须标注数据日期与来源，缺失项写“数据缺失/未采集”。",
+        ]
+        if policy:
+            lines.append(
+                "\n当前政策利率：目标区间 {low}%–{high}%；EFFR {effr}%（{date}，{source}）；"
+                "近5个有效日 EFFR 变动 {chg} bp；上一次 FOMC 决议日 {prev}。".format(
+                    low=cls._format_number(policy.get('target_lower')),
+                    high=cls._format_number(policy.get('target_upper')),
+                    effr=cls._format_number(policy.get('effr')),
+                    date=policy.get('effr_date') or '未知',
+                    source=policy.get('source') or '未知来源',
+                    chg=cls._format_number(outlook.get('recent_effr_change_bp')),
+                    prev=outlook.get('previous_meeting_date') or '未知',
+                )
+            )
+        else:
+            lines.append("\n当前政策利率：数据缺失/未采集。")
+        if next_meeting:
+            lines.append(
+                "\n时点提醒：下次 FOMC 决议日 **{decision}**（距今 **{days} 天**，"
+                "提醒级别：{level}）；声明北京时间 {statement}，发布会 {presser}；"
+                "{sep}；建议自 {prepare} 起进入决议前准备期；会议纪要预计 {minutes}；"
+                "之后会议：{later}。".format(
+                    decision=next_meeting.get('decision_date'),
+                    days=next_meeting.get('days_until'),
+                    level=next_meeting.get('alert_level'),
+                    statement=next_meeting.get('statement_beijing'),
+                    presser=next_meeting.get('press_conference_beijing'),
+                    sep="本次含经济预测与点阵图（SEP）"
+                    if next_meeting.get('has_sep')
+                    else "本次不含点阵图",
+                    prepare=next_meeting.get('prepare_from'),
+                    minutes=next_meeting.get('minutes_expected'),
+                    later="、".join(next_meeting.get('later_meetings') or []) or "无",
+                )
+            )
+        else:
+            lines.append("\n时点提醒：FOMC 会议日期数据缺失/未采集。")
+        if lean:
+            lines.append(
+                "\n市场隐含倾向：**{label}**（下次会议隐含加息 {hike}、降息 {cut}；"
+                "首次隐含加息概率≥50%的会议：{first}；至 {last} 累计隐含 {cum} bp）。".format(
+                    label=lean.get('label', '数据缺失/未采集'),
+                    hike=cls._format_ratio_pct(lean.get('next_meeting_hike_prob')),
+                    cut=cls._format_ratio_pct(lean.get('next_meeting_cut_prob')),
+                    first=lean.get('first_hike_meeting_ge_50pct') or '无',
+                    last=lean.get('last_meeting') or 'N/A',
+                    cum=cls._format_number(lean.get('cumulative_bp_to_last')),
+                )
+            )
+        if outlook.get('path'):
+            lines.append(
+                "\n| 决议日 | 会前利率 | 会后隐含利率 | 隐含变动bp | 加息概率(近似) | "
+                "降息概率(近似) | 加息概率5日变化(百分点) | 含点阵图 | 推导方式 |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for entry in outlook['path']:
+                lines.append(
+                    "| {date} | {pre} | {post} | {chg} | {hike} | {cut} | {d5} | "
+                    "{sep} | {method}（置信度：{conf}） |".format(
+                        date=entry.get('decision_date'),
+                        pre=cls._format_number(entry.get('pre_rate')),
+                        post=cls._format_number(entry.get('post_rate')),
+                        chg=cls._format_number(entry.get('change_bp')),
+                        hike=cls._format_ratio_pct(entry.get('hike_prob')),
+                        cut=cls._format_ratio_pct(entry.get('cut_prob')),
+                        d5=cls._format_number(entry.get('hike_prob_change_5d_pts')),
+                        sep="是" if entry.get('has_sep') else "否",
+                        method=cls._prompt_cell(entry.get('method') or '缺失', 50),
+                        conf=entry.get('confidence'),
+                    )
+                )
+        if outlook.get('futures_price_dates'):
+            lines.append(
+                "期货数据日期：" + "、".join(outlook['futures_price_dates'][-3:])
+                + f"；合约数 {outlook.get('futures_contracts', 0)}。"
+            )
+        dots = outlook.get('dots') or {}
+        if dots.get('available'):
+            lines.append(
+                "官方 SEP 中位数（FRED）："
+                + "；".join(
+                    f"{item['label']} {item['period']}年 {item['value']}%"
+                    for item in dots.get('items', [])
+                )
+                + f"。{dots.get('note', '')}"
+            )
+        else:
+            lines.append("官方 SEP 点阵：数据缺失/未采集。")
+        news = outlook.get('news') or {}
+        if news.get('items'):
+            lines.append(
+                "\n美联储利率相关新闻（共 {n} 条命中，偏鹰 {h}、偏鸽 {d}；{note}）：".format(
+                    n=news.get('matched_count', 0),
+                    h=news.get('hawkish_titles', 0),
+                    d=news.get('dovish_titles', 0),
+                    note=news.get('note', ''),
+                )
+            )
+            for item in news['items']:
+                lines.append(
+                    "- [{stance}] {title}（{source}，{date}）".format(
+                        stance=item.get('stance'),
+                        title=item.get('title'),
+                        source=item.get('source'),
+                        date=str(item.get('published_at', ''))[:10],
+                    )
+                )
+        else:
+            lines.append("美联储利率相关新闻：本轮未命中，机构预测数据缺失/未采集。")
+        lines.append("\n情景矩阵（历史常见传导方向，非预测）：")
+        lines.append(
+            "| 情景 | 股市 | 债市 | 贵金属 | 大宗商品 | 能源 |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in outlook.get('scenario_matrix') or []:
+            lines.append(
+                "| {scenario} | {equities} | {bonds} | {pm} | {commodities} | {energy} |".format(
+                    scenario=cls._prompt_cell(row.get('scenario')),
+                    equities=cls._prompt_cell(row.get('equities'), 120),
+                    bonds=cls._prompt_cell(row.get('bonds'), 100),
+                    pm=cls._prompt_cell(row.get('precious_metals'), 100),
+                    commodities=cls._prompt_cell(row.get('commodities'), 100),
+                    energy=cls._prompt_cell(row.get('energy'), 100),
+                )
+            )
+        lines.append("\n应对时间线（可按持仓调整）：")
+        for step in outlook.get('response_playbook') or []:
+            lines.append(f"- {step.get('phase')}：{step.get('actions')}")
+        lines.append(f"\n方法说明：{outlook.get('methodology', '')}")
+        if outlook.get('stale_components'):
+            lines.append(
+                "> 以下组件使用缓存（需在报告中注明）："
+                + "、".join(outlook['stale_components'])
+            )
+        if outlook.get('missing'):
+            lines.append("> 缺失项：" + "；".join(outlook['missing']))
+        if outlook.get('errors'):
+            lines.append("> 采集提示：" + "；".join(outlook['errors'][:4]))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_ratio_pct(value: Any) -> str:
+        """把 0-1 比例格式化为百分数。"""
+        if value is None:
+            return "N/A"
+        try:
+            return f"{float(value) * 100:.0f}%"
         except (TypeError, ValueError):
             return str(value)
 
@@ -1158,8 +1437,16 @@ class LLMAnalyzer:
 #### 4.2 科技急跌风险监测
 - 明确这是**脆弱性预警**而非黑天鹅的确定性预测。
 - 仅在数据支持时讨论：相对沪深300的5日跑输、20日跌幅/回撤、MA20/MA60、下跌日放量、政策/新闻压力。
-- 对“估值、北向资金、融资余额”等未采集数据，写明“未采集，无法验证”；不可将相关性写为因果关系。
+- 对北向资金等仍未采集数据，写明“未采集，无法验证”；融资余额与指数估值若已在【A股大跌后五问评分】提供则直接引用，不可将相关性写为因果关系。
 - 用不超过 4 行的表格给出已触发信号、合理解释/传导链、后续触发阈值、缓解信号与风控动作。
+
+#### 4.3 大跌后五问评分与配置建议
+- 本子节必须始终输出。若提供【A股大跌后五问评分】，先用不超过 5 行列表复述程序总分、五条件分数与关键证据；不得改写“数据缺失/未采集”字段，不得把总分写成已确认底部或满仓信号。
+- 结合三原则：不猜精确底、分批建仓、买错比买早更危险。
+- 必须输出一张配置表（最多 5 行）：`标的/板块 | 对应条件依据 | 操作倾向 | 仓位上限 | 失效信号`。
+- 标的只能选自输入候选清单中本轮已有行情者（如沪深300、银行ETF、消费ETF、创业板指、半导体ETF、科创50）；科创50若估值仍高，必须写明“跌得多≠便宜”。
+- 盈利条件若为缺失，可在有可核验新闻财报证据时写“待验证0.5”，禁止伪造营收/净利数字。
+- 子节末尾固定写：本报告仅为基于公开信息的情景分析，不构成投资建议。
 """
         if not include_a_share:
             a_share_section = """
@@ -1206,7 +1493,7 @@ class LLMAnalyzer:
 ## 固定报告结构
 
 ### 1. 今日决策摘要
-用一张不超过 5 行的表格，优先给出：最重要事件、市场影响、当前操作倾向、需立即关注的触发条件。将最高优先级风险和动作放在第一行。
+用一张不超过 5 行的表格，优先给出：最重要事件、市场影响、当前操作倾向、需立即关注的触发条件。将最高优先级风险和动作放在第一行。若【美联储加息预期与FOMC时点】的提醒级别为“紧急/高/中/提示”，表中必须有一行写明 FOMC 决议日、倒计时和决议前应对动作（细节引用 3.1）。
 
 ### 2. 关键风险与黑天鹅监测
 - 只列 2–3 个最高优先级情景，合并地缘政治、金融、供应链和科技风险，避免另写区域新闻综述。
@@ -1235,6 +1522,14 @@ class LLMAnalyzer:
 - 其他商品若标注“过热/超卖”，在同一张表说明均值回归风险，不得只外推趋势。
 - 不另列商品标的清单；与各市场的具体行业建议仅在第 4–6 章出现。
 
+#### 3.1 美联储加息预期、时点提醒与跨资产影响
+- 本子节必须始终输出（本子节可使用 2 张表，不受“每章 1 张表”限制；每张表最多 5 行）。若提供【美联储加息预期与FOMC时点】，数据只能取自该输入块，禁止补造概率、利率、日期或机构预测；缺失项写“数据缺失/未采集”。
+- 第一行必须是加粗的**时点提醒**：下次 FOMC 决议日、距今天数、北京时间声明/发布会时间、是否含点阵图、提醒级别；提醒级别为“紧急/高/中/提示”时，同步要求在第 1 章决策摘要和第 7.2 节各写一条应对动作。
+- 第一张表（预期路径）：`决议日 | 市场隐含倾向 | 隐含加息/降息概率（近似） | 5日预期变化 | 备注`。必须说明概率来自联邦基金期货的代理估算，不是 CME FedWatch；若 SEP 点阵或机构/官员预测新闻已提供，用 1–2 句对比“官方点阵 vs 市场定价”，并注明新闻为标题级线索；若无加息定价，明确写出并把本节改写为“若转向加息”的预案。
+- 第二张表（跨资产影响，固定 5 行：股市、债市、贵金属、大宗商品、能源）：`资产 | 加息超预期/指引偏鹰 | 符合预期 | 暂停或偏鸽 | 关键观察指标与失效条件`。基础方向取自输入情景矩阵，并结合本报告已有数据（美元、10年期/13周收益率、实际利率、黄金脆弱性、油价趋势、A股/美股相对强弱）做个性化调整；同一资产的多空依据必须并列，禁止给价格目标或确定性涨跌结论；黄金若标注过热或脆弱性中/高，不得写成利好追涨。
+- 表后用不超过 4 条列表给出“**决议前后应对清单**”，按输入应对时间线（决议前7-3天、前1天、决议日、决议后1-3天）写出仓位、杠杆/期权/期货（标注高风险与失效/止损条件）和需要盯的指标；A股/港股要补一句外资流向与人民币传导。
+- 若概率为“较低置信度”或数据来自缓存，必须在时点提醒后注明。
+
 {a_share_section}
 
 ### 5. 美股：行业与风险偏好
@@ -1254,6 +1549,7 @@ class LLMAnalyzer:
 
 #### 7.2 本周执行与观察
 - 给出不超过 5 条按优先级排序的动作/观察项，覆盖仓位、对冲、事件日历和风险警戒线。
+- 若提供【美联储加息预期与FOMC时点】，第一条必须是 FOMC 倒计时与决议前后应对动作（引用 3.1，不重复展开表格）。
 - 若本轮存在新的 278-T，加入一条后续 OGE 披露观察项；说明交易后最迟45天申报，且公开仍有延迟。无新报告不得解释为无交易。
 {long_term_section}
 
@@ -1291,7 +1587,7 @@ class LLMAnalyzer:
 
 ---
 
-请严格按照报告结构逐章输出分析，不要省略任何章节或固定子节。**全程使用 Markdown 格式**，表格用 `| 列 |` 语法，重点用 `**粗体**`，列表前后留空行。第2.2节必须展示特朗普OGE官方交易与年度持仓基线；即使明细未可靠解析，也必须说明文件状态和缺失原因。第3章应整合大宗商品、财政、货币与利率的跨资产传导；若提供【黄金脆弱性信号】，黄金判断必须多空并列并引用利率/美元20日变化，过热或等级中/高时不得建议追涨。第4至6章给出相关投资工具和风控条件。若提供【特朗普 OGE 官方财务披露】，第2.1、第2.2和第5章只能以OGE字段认定交易/持仓，可信媒体仅辅助解释，不得补造ticker、金额或本人决策。{long_term_instruction}市场和行业章节必须标注所引用数据的日期、缺失项与失效条件。"""
+请严格按照报告结构逐章输出分析，不要省略任何章节或固定子节。**全程使用 Markdown 格式**，表格用 `| 列 |` 语法，重点用 `**粗体**`，列表前后留空行。第2.2节必须展示特朗普OGE官方交易与年度持仓基线；即使明细未可靠解析，也必须说明文件状态和缺失原因。第3章应整合大宗商品、财政、货币与利率的跨资产传导；若提供【黄金脆弱性信号】，黄金判断必须多空并列并引用利率/美元20日变化，过热或等级中/高时不得建议追涨。第3.1节必须输出美联储加息预期、FOMC倒计时提醒与股/债/贵金属/大宗商品/能源影响表，概率只能引用输入的代理估算并注明非CME FedWatch；第4.3节必须输出大跌后五问评分与配置表；只推荐输入候选中已有行情的标的，不得把总分写成底部确认。第4至6章给出相关投资工具和风控条件。若提供【特朗普 OGE 官方财务披露】，第2.1、第2.2和第5章只能以OGE字段认定交易/持仓，可信媒体仅辅助解释，不得补造ticker、金额或本人决策。{long_term_instruction}市场和行业章节必须标注所引用数据的日期、缺失项与失效条件。"""
     
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         """
@@ -1357,6 +1653,9 @@ class LLMAnalyzer:
             'disclosure_transactions_count': 0,
             'disclosure_holdings_count': 0,
             'disclosure_data': {},
+            'ashare_crash_assessment': {},
+            'ashare_crash_total_score': None,
+            'fed_rate_outlook': {},
             'regions_covered': [],
             'analysis': '暂无分析结果',
             'raw_articles': []

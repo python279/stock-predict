@@ -32,6 +32,12 @@ class MarketData:
     volume: Optional[float]
     volume_ratio_20d: Optional[float]
     drawdown_20d_pct: Optional[float]
+    high_252d: Optional[float]
+    high_252d_date: Optional[str]
+    drawdown_from_high_252d_pct: Optional[float]
+    ytd_high: Optional[float]
+    ytd_high_date: Optional[str]
+    drawdown_from_ytd_high_pct: Optional[float]
     volatility_20d_pct: Optional[float]
     risk_signals: List[str]
     risk_level: str
@@ -248,6 +254,10 @@ class MarketDataFetcher:
             average_volume = sum(volumes[-20:]) / 20
             if average_volume:
                 volume_ratio = round(latest_volume / average_volume, 2)
+        high_252d, high_252d_date, drawdown_252d = self._drawdown_from_peak(
+            rows, window=252
+        )
+        ytd_high, ytd_high_date, drawdown_ytd = self._drawdown_from_ytd_peak(rows)
 
         return MarketData(
             name=asset.get("name", asset.get("symbol", "")),
@@ -266,6 +276,12 @@ class MarketDataFetcher:
             volume=latest_volume,
             volume_ratio_20d=volume_ratio,
             drawdown_20d_pct=self._drawdown(closes, 20),
+            high_252d=high_252d,
+            high_252d_date=high_252d_date,
+            drawdown_from_high_252d_pct=drawdown_252d,
+            ytd_high=ytd_high,
+            ytd_high_date=ytd_high_date,
+            drawdown_from_ytd_high_pct=drawdown_ytd,
             volatility_20d_pct=self._volatility(closes, 20),
             risk_signals=[],
             risk_level="待评估",
@@ -336,6 +352,56 @@ class MarketDataFetcher:
         if peak == 0:
             return None
         return round((closes[-1] / peak - 1) * 100, 2)
+
+    @staticmethod
+    def _drawdown_from_peak(
+        rows: List[Dict[str, Any]], window: int = 252
+    ) -> tuple:
+        """现价相对近 N 个交易日最高收盘价的回撤。"""
+        usable = [
+            row
+            for row in rows[-window:]
+            if row.get("close") is not None
+        ]
+        if len(usable) < min(60, window):
+            return None, None, None
+        peak_row = max(usable, key=lambda item: item["close"])
+        peak = peak_row["close"]
+        latest = usable[-1]["close"]
+        if not peak:
+            return None, None, None
+        return (
+            round(peak, 4),
+            peak_row.get("date"),
+            round((latest / peak - 1) * 100, 2),
+        )
+
+    @staticmethod
+    def _drawdown_from_ytd_peak(rows: List[Dict[str, Any]]) -> tuple:
+        """现价相对当年最高收盘价的回撤。"""
+        if not rows:
+            return None, None, None
+        year = str(rows[-1].get("date") or "")[:4]
+        if not year.isdigit():
+            return None, None, None
+        usable = [
+            row
+            for row in rows
+            if str(row.get("date") or "").startswith(year)
+            and row.get("close") is not None
+        ]
+        if len(usable) < 20:
+            return None, None, None
+        peak_row = max(usable, key=lambda item: item["close"])
+        peak = peak_row["close"]
+        latest = usable[-1]["close"]
+        if not peak:
+            return None, None, None
+        return (
+            round(peak, 4),
+            peak_row.get("date"),
+            round((latest / peak - 1) * 100, 2),
+        )
 
     @staticmethod
     def _volatility(closes: List[float], window: int) -> Optional[float]:

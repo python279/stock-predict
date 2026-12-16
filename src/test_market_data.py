@@ -423,6 +423,318 @@ class CommodityOverheatTest(unittest.TestCase):
         self.assertEqual(item.overheat_signal, "正常")
 
 
+class MarketDrawdownFieldsTest(unittest.TestCase):
+    def test_252d_and_ytd_drawdown_are_computed(self):
+        from market_data_fetcher import MarketDataFetcher
+
+        fetcher = MarketDataFetcher({"markets": {"enabled": True, "historical_days": 260}})
+        rows = []
+        for index in range(200):
+            month = 1 + (index // 28)
+            day = 1 + (index % 28)
+            rows.append(
+                {
+                    "date": f"2026-{min(month, 11):02d}-{day:02d}",
+                    "close": 100 + index * 0.1,
+                    "volume": 1000,
+                }
+            )
+        rows[150]["date"] = "2026-06-25"
+        rows[150]["close"] = 200.0
+        for offset, index in enumerate(range(151, 200), start=1):
+            rows[index]["date"] = f"2026-07-{(offset % 28) + 1:02d}"
+            rows[index]["close"] = 200 - offset * 1.5
+        rows[-1]["date"] = "2026-11-20"
+        rows[-1]["close"] = 120.0
+
+        item = fetcher._build_market_data(
+            {"name": "创业板指", "symbol": "399006", "market": "CN", "sector": "tech"},
+            rows,
+            "test",
+        )
+
+        self.assertEqual(item.high_252d, 200.0)
+        self.assertEqual(item.high_252d_date, "2026-06-25")
+        self.assertEqual(item.drawdown_from_high_252d_pct, -40.0)
+        self.assertEqual(item.ytd_high, 200.0)
+        self.assertEqual(item.drawdown_from_ytd_high_pct, -40.0)
+
+
+class AshareCrashAssessmentTest(unittest.TestCase):
+    def test_margin_and_valuation_parsing(self):
+        from ashare_crash_fetcher import AshareCrashFetcher
+
+        fetcher = AshareCrashFetcher(
+            {
+                "ashare_crash_assessment": {
+                    "enabled": True,
+                    "retry_attempts": 1,
+                    "valuation_indices": [
+                        {
+                            "name": "沪深300",
+                            "symbol": "000300",
+                            "danjuan_code": "SH000300",
+                            "role": "broad",
+                        }
+                    ],
+                }
+            }
+        )
+        fetcher._request_json = Mock(
+            side_effect=[
+                {
+                    "result": {
+                        "data": [
+                            {
+                                "DIM_DATE": "2026-11-19 00:00:00",
+                                "RZYE": 2.19e12,
+                                "RZYEZB": 2.52,
+                                "RZJME": -1e10,
+                                "LTSZ": 8e13,
+                            },
+                            {
+                                "DIM_DATE": "2026-06-30 00:00:00",
+                                "RZYE": 3.01e12,
+                                "RZYEZB": 3.1,
+                                "RZJME": 1e10,
+                                "LTSZ": 8e13,
+                            },
+                        ]
+                    }
+                },
+                {
+                    "data": {
+                        "items": [
+                            {
+                                "index_code": "SH000300",
+                                "name": "沪深300",
+                                "pe": 13.5,
+                                "pb": 1.3,
+                                "pe_percentile": 0.68,
+                                "bond_yeild": 0.05,
+                                "eva_type": "mid",
+                                "date": "11-20",
+                            }
+                        ]
+                    }
+                },
+            ]
+        )
+
+        result = fetcher.fetch_inputs()
+
+        self.assertEqual(result["margin"]["latest"]["balance_trillion"], 2.19)
+        self.assertEqual(result["margin"]["latest"]["peak_balance_trillion"], 3.01)
+        self.assertAlmostEqual(
+            result["margin"]["latest"]["drawdown_from_peak_pct"], -27.24, places=1
+        )
+        self.assertEqual(result["valuations"][0]["pe"], 13.5)
+        self.assertAlmostEqual(
+            result["valuations"][0]["equity_risk_premium_proxy"], 0.0241, places=3
+        )
+
+    def test_scoring_boundaries_and_missing_earnings(self):
+        from ashare_crash_signals import evaluate_ashare_crash
+
+        market_data = {
+            "items": [
+                {
+                    "symbol": "000001",
+                    "name": "上证指数",
+                    "price": 3500,
+                    "price_date": "2026-11-20",
+                    "drawdown_from_high_252d_pct": -17.8,
+                },
+                {
+                    "symbol": "000300",
+                    "name": "沪深300",
+                    "price": 3950,
+                    "price_date": "2026-11-20",
+                    "drawdown_from_high_252d_pct": -16.0,
+                    "change_5d_pct": -3.0,
+                },
+                {
+                    "symbol": "399006",
+                    "name": "创业板指",
+                    "price": 2212,
+                    "price_date": "2026-11-20",
+                    "drawdown_from_high_252d_pct": -49.0,
+                    "change_5d_pct": -5.0,
+                },
+                {
+                    "symbol": "000688",
+                    "name": "科创50",
+                    "price": 1230,
+                    "price_date": "2026-11-20",
+                    "drawdown_from_high_252d_pct": -30.0,
+                },
+                {
+                    "symbol": "^VIX",
+                    "price": 28,
+                    "price_date": "2026-11-20",
+                    "change_5d_pct": 10,
+                },
+                {
+                    "symbol": "005930.KS",
+                    "change_5d_pct": -7,
+                    "price_date": "2026-11-20",
+                },
+                {
+                    "symbol": "000660.KS",
+                    "change_5d_pct": -6,
+                    "price_date": "2026-11-20",
+                },
+                {
+                    "symbol": "512800.SS",
+                    "name": "银行ETF",
+                    "price": 0.9,
+                    "price_date": "2026-11-20",
+                    "change_5d_pct": 1.0,
+                },
+            ]
+        }
+        crash_inputs = {
+            "margin": {
+                "latest": {
+                    "date": "2026-11-19",
+                    "balance_trillion": 2.19,
+                    "peak_date": "2026-06-30",
+                    "peak_balance_trillion": 3.01,
+                    "drawdown_from_peak_pct": -27.0,
+                    "change_5d_pct": -1.0,
+                    "balance_to_float_pct": 2.5,
+                },
+                "source": "test",
+            },
+            "valuations": [
+                {
+                    "name": "沪深300",
+                    "symbol": "000300",
+                    "role": "broad",
+                    "pe": 13.5,
+                    "pe_percentile": 0.68,
+                    "equity_risk_premium_proxy": 0.024,
+                    "value_date": "11-20",
+                },
+                {
+                    "name": "创业板",
+                    "symbol": "399006",
+                    "role": "growth",
+                    "pe": 25.0,
+                    "pe_percentile": 0.02,
+                    "equity_risk_premium_proxy": -0.01,
+                    "value_date": "11-20",
+                },
+                {
+                    "name": "科创50",
+                    "symbol": "000688",
+                    "role": "star",
+                    "pe": 90.0,
+                    "pe_percentile": 0.74,
+                    "equity_risk_premium_proxy": -0.04,
+                    "value_date": "11-20",
+                },
+            ],
+        }
+
+        result = evaluate_ashare_crash(
+            market_data=market_data,
+            crash_inputs=crash_inputs,
+            macro_data={"items": [{"symbol": "^TNX", "change_20d_pts": 0.3}]},
+            gold_signals={"level": "中"},
+        )
+
+        scores = {item["name"]: item["score"] for item in result["conditions"]}
+        self.assertEqual(scores["跌够了吗"], 1.0)
+        self.assertEqual(scores["有没有杠杆踩踏"], 1.0)
+        self.assertEqual(scores["盈利崩了吗"], 0.0)
+        self.assertEqual(scores["估值便宜吗"], 1.0)
+        self.assertEqual(scores["外冲结束了吗"], 0.0)
+        self.assertEqual(result["total_score"], 3.0)
+        self.assertTrue(any(item["symbol"] == "000300" for item in result["candidates"]))
+        self.assertEqual(result["interpretation"]["label"], "赔率改善但不确定")
+        self.assertIn("小仓分批", result["action_bias"])
+
+    def test_prompt_includes_ashare_crash_block(self):
+        analyzer = LLMAnalyzer.__new__(LLMAnalyzer)
+        analyzer.config = {}
+        block = analyzer._format_ashare_crash_assessment(
+            {
+                "total_score": 3.5,
+                "max_score": 5,
+                "action_bias": "可小仓分批，必须写清失效条件",
+                "interpretation": {
+                    "label": "赔率改善但不确定",
+                    "summary": "赔率较前改善",
+                },
+                "conditions": [
+                    {
+                        "name": "跌够了吗",
+                        "score": 1,
+                        "max_score": 1,
+                        "status": "ok",
+                        "reason": "回撤充分",
+                        "evidence": ["上证回撤-17.8%"],
+                        "missing": [],
+                    }
+                ],
+                "candidates": [
+                    {
+                        "name": "沪深300",
+                        "symbol": "000300",
+                        "role": "broad",
+                        "price": 3950,
+                        "price_date": "2026-11-20",
+                        "change_5d_pct": -2,
+                        "drawdown_from_high_252d_pct": -16,
+                        "pe": 13.5,
+                        "pe_percentile": 0.68,
+                        "note": "宽基分批候选",
+                    }
+                ],
+                "principles": ["不猜精确底"],
+                "scope_note": "仅限已采集行情",
+            }
+        )
+
+        self.assertIn("【A股大跌后五问评分】", block)
+        self.assertIn("总分：**3.5/5**", block)
+        self.assertIn("沪深300", block)
+
+    def test_fetcher_failure_uses_cache_without_raising(self):
+        from ashare_crash_fetcher import AshareCrashFetcher
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = AshareCrashFetcher(
+                {
+                    "ashare_crash_assessment": {
+                        "enabled": True,
+                        "retry_attempts": 1,
+                        "cache_dir": directory,
+                    }
+                }
+            )
+            snapshot = {
+                "fetched_at": "2026-11-20T00:00:00+00:00",
+                "margin": {"latest": {"balance_trillion": 2.2}, "series": []},
+                "valuations": [{"symbol": "000300", "pe": 13}],
+                "errors": [],
+                "stale_cache": False,
+            }
+            Path(directory, "latest_assessment_inputs.json").write_text(
+                __import__("json").dumps(snapshot), encoding="utf-8"
+            )
+            fetcher._fetch_margin_series = Mock(side_effect=RuntimeError("down"))
+            fetcher._fetch_danjuan_valuations = Mock(side_effect=RuntimeError("down"))
+
+            result = fetcher.fetch_inputs()
+
+            self.assertTrue(result["stale_cache"])
+            self.assertEqual(result["valuations"][0]["pe"], 13)
+
+
 class GoldSignalsTest(unittest.TestCase):
     @staticmethod
     def _gold(**overrides):
@@ -515,6 +827,237 @@ class GoldSignalsTest(unittest.TestCase):
         self.assertIn("脆弱性等级：**高**", block)
         self.assertIn("| 10年期实际利率 |", block)
         self.assertNotIn("\n- ", block)
+
+
+class FedRateOutlookTest(unittest.TestCase):
+    CALENDAR_HTML = """
+    <div class="panel panel-default">
+      <div class="panel-heading"><h4>2027 FOMC Meetings</h4></div>
+      <div class="fomc-meeting"><div class="fomc-meeting__month"><strong>January</strong></div>
+        <div class="fomc-meeting__date">26-27</div></div>
+      <div class="fomc-meeting"><div class="fomc-meeting__month"><strong>March</strong></div>
+        <div class="fomc-meeting__date">16-17*</div></div>
+      <div class="fomc-meeting"><div class="fomc-meeting__month"><strong>October</strong></div>
+        <div class="fomc-meeting__date">31-1</div></div>
+    </div>
+    """
+
+    def test_parse_fomc_calendar_uses_decision_day_and_sep_flag(self):
+        from fed_rate_outlook import parse_fomc_calendar
+
+        meetings = parse_fomc_calendar(self.CALENDAR_HTML)
+
+        self.assertEqual(
+            [m["decision_date"] for m in meetings],
+            ["2027-01-27", "2027-03-17", "2027-11-01"],
+        )
+        self.assertFalse(meetings[0]["has_sep"])
+        self.assertTrue(meetings[1]["has_sep"])
+
+    def test_implied_path_hike_and_cut_probabilities(self):
+        from datetime import date
+        from fed_rate_outlook import compute_implied_path
+
+        meetings = [
+            {"decision_date": "2027-01-27", "has_sep": False},
+            {"decision_date": "2027-03-17", "has_sep": True},
+        ]
+        path = compute_implied_path(
+            4.00,
+            meetings,
+            {"2027-02": 4.25, "2027-03": 4.30},
+            date(2026, 12, 15),
+        )
+
+        self.assertEqual(path[0]["hike_prob"], 1.0)
+        self.assertEqual(path[0]["post_rate"], 4.25)
+        self.assertIn("次月合约", path[0]["method"])
+        # (4.30*31 - 4.25*17) / 14 = 4.3607
+        self.assertAlmostEqual(path[1]["post_rate"], 4.361, places=3)
+        self.assertAlmostEqual(path[1]["hike_prob"], 0.443, places=2)
+        self.assertEqual(path[1]["cut_prob"], 0.0)
+        self.assertAlmostEqual(path[1]["cumulative_bp"], 36.1, places=1)
+
+        cut_path = compute_implied_path(
+            4.00, meetings[:1], {"2027-02": 3.875}, date(2026, 12, 15)
+        )
+        self.assertEqual(cut_path[0]["hike_prob"], 0.0)
+        self.assertAlmostEqual(cut_path[0]["cut_prob"], 0.5, places=2)
+
+    def test_missing_future_contract_breaks_chain_without_error(self):
+        from datetime import date
+        from fed_rate_outlook import compute_implied_path
+
+        path = compute_implied_path(
+            4.00,
+            [
+                {"decision_date": "2027-01-27"},
+                {"decision_date": "2027-03-17"},
+            ],
+            {},
+            date(2026, 12, 15),
+        )
+
+        self.assertIsNone(path[0]["hike_prob"])
+        self.assertIsNone(path[1]["hike_prob"])
+        self.assertEqual(path[0]["confidence"], "缺失")
+
+    def test_evaluate_reminds_next_meeting_with_beijing_time_and_alert(self):
+        from datetime import date
+        from fed_rate_outlook import evaluate_fed_rate_outlook
+
+        inputs = {
+            "policy_rate": {
+                "effr": 4.14,
+                "effr_date": "2026-12-11",
+                "target_lower": 4.0,
+                "target_upper": 4.25,
+                "recent_effr": [
+                    {"date": "2026-12-09", "rate": 3.89},
+                    {"date": "2026-12-11", "rate": 4.14},
+                ],
+            },
+            "meetings": [
+                {"decision_date": "2026-12-09", "has_sep": True},
+                {"decision_date": "2027-01-27", "has_sep": False},
+                {"decision_date": "2027-06-09", "has_sep": True},
+            ],
+            "futures": [
+                {
+                    "month": "2027-02",
+                    "price": 95.65,
+                    "price_date": "2026-12-14",
+                    "prev_price": 95.85,
+                    "prev_price_date": "2026-12-08",
+                }
+            ],
+        }
+
+        outlook = evaluate_fed_rate_outlook(inputs, {}, today=date(2027, 1, 25))
+
+        next_meeting = outlook["next_meeting"]
+        self.assertEqual(next_meeting["decision_date"], "2027-01-27")
+        self.assertEqual(next_meeting["days_until"], 2)
+        self.assertEqual(next_meeting["alert_level"], "高")
+        # 1 月为美东标准时间，14:00 ET = 次日 03:00 北京时间
+        self.assertEqual(next_meeting["statement_beijing"], "2027-01-28 03:00")
+        self.assertEqual(outlook["previous_meeting_date"], "2026-12-09")
+        self.assertEqual(outlook["recent_effr_change_bp"], 25.0)
+        first = outlook["path"][0]
+        self.assertAlmostEqual(first["hike_prob"], 0.84, places=2)
+        # 5 日前隐含 4.15% → 加息概率约 4%；现 84%，上升 80 个百分点
+        self.assertEqual(first["hike_prob_change_5d_pts"], 80.0)
+        self.assertIn("加息", outlook["lean"]["label"])
+        self.assertIn("不是 CME FedWatch", outlook["methodology"])
+        # 夏令时：6 月 14:00 EDT = 次日 02:00 北京时间
+        summer = evaluate_fed_rate_outlook(inputs, {}, today=date(2027, 6, 1))
+        self.assertEqual(
+            summer["next_meeting"]["statement_beijing"], "2027-06-10 02:00"
+        )
+
+    def test_evaluate_marks_missing_data_instead_of_fabricating(self):
+        from datetime import date
+        from fed_rate_outlook import evaluate_fed_rate_outlook
+
+        outlook = evaluate_fed_rate_outlook({}, {}, today=date(2026, 12, 15))
+
+        self.assertEqual(outlook["path"], [])
+        self.assertIsNone(outlook["next_meeting"])
+        self.assertTrue(any("缺失" in item for item in outlook["missing"]))
+        self.assertFalse(outlook["dots"]["available"])
+
+    def test_collect_news_filters_fed_rate_titles(self):
+        from fed_rate_outlook import FedRateOutlookFetcher
+
+        fetcher = FedRateOutlookFetcher({"fed_rate_outlook": {}})
+        now = datetime.now(timezone.utc)
+        articles = [
+            Article("Fed officials signal another rate hike in 2027", "", "", "u1", "Reuters", now),
+            Article("Fed holds rates, markets price pause", "", "", "u2", "Bloomberg", now),
+            Article("Bred and fed cattle prices rise", "", "", "u3", "Farm", now),
+            Article("美联储官员称加息路径取决于通胀", "", "", "u4", "新华社", now),
+            Article("Tech stocks rally", "Apple news", "", "u5", "CNBC", now),
+        ]
+
+        news = fetcher.collect_news(articles)
+
+        titles = [item["title"] for item in news["items"]]
+        self.assertEqual(news["matched_count"], 3)
+        self.assertNotIn("Bred and fed cattle prices rise", titles)
+        self.assertEqual(news["hawkish_titles"], 2)
+        self.assertEqual(news["dovish_titles"], 1)
+
+    def test_fetch_failure_falls_back_to_cache_and_config_dates(self):
+        from datetime import date
+        from fed_rate_outlook import FedRateOutlookFetcher
+
+        with tempfile.TemporaryDirectory() as directory:
+            fetcher = FedRateOutlookFetcher(
+                {
+                    "fed_rate_outlook": {
+                        "cache_dir": directory,
+                        "fomc_fallback_dates": [
+                            {"date": "2027-01-27", "sep": False},
+                            "2027-03-17*",
+                        ],
+                    }
+                }
+            )
+            Path(directory, "latest_inputs.json").write_text(
+                json.dumps(
+                    {"policy_rate": {"effr": 4.14, "target_lower": 4.0, "target_upper": 4.25}}
+                ),
+                encoding="utf-8",
+            )
+            fetcher._fetch_policy_rate = Mock(side_effect=RuntimeError("down"))
+            fetcher._fetch_meetings = Mock(side_effect=RuntimeError("down"))
+            fetcher._fetch_futures = Mock(side_effect=RuntimeError("down"))
+            fetcher._fetch_dots = Mock(return_value=[])
+
+            result = fetcher.fetch_inputs([], today=date(2026, 12, 15))
+
+            self.assertEqual(result["policy_rate"]["effr"], 4.14)
+            self.assertIn("policy_rate", result["stale_components"])
+            self.assertEqual(result["meetings_source"], "config_fallback")
+            self.assertEqual(result["meetings"][1]["decision_date"], "2027-03-17")
+            self.assertTrue(result["meetings"][1]["has_sep"])
+            self.assertEqual(len(result["errors"]), 3)
+
+    def test_prompt_block_and_system_prompt_require_subsection_3_1(self):
+        from datetime import date
+        from fed_rate_outlook import evaluate_fed_rate_outlook
+
+        outlook = evaluate_fed_rate_outlook(
+            {
+                "policy_rate": {"effr": 4.14, "target_lower": 4.0, "target_upper": 4.25},
+                "meetings": [{"decision_date": "2027-01-27", "has_sep": False}],
+                "futures": [
+                    {"month": "2027-02", "price": 95.65, "price_date": "2026-12-14"}
+                ],
+            },
+            {},
+            today=date(2026, 12, 15),
+        )
+        analyzer = LLMAnalyzer.__new__(LLMAnalyzer)
+        analyzer.config = {}
+        analyzer.analysis_config = {}
+
+        block = analyzer._format_fed_rate_outlook(outlook)
+        summary = analyzer._prepare_news_summary(
+            [], {}, {}, {}, {}, {}, {}, {}, outlook
+        )
+        system_prompt = analyzer._build_system_prompt()
+        user_prompt = analyzer._build_user_prompt("x")
+
+        self.assertIn("【美联储加息预期与FOMC时点】", block)
+        self.assertIn("2027-01-27", block)
+        self.assertIn("不是 CME FedWatch", block)
+        self.assertIn("股市", block)
+        self.assertIn("能源", block)
+        self.assertIn("【美联储加息预期与FOMC时点】", summary)
+        self.assertIn("#### 3.1 美联储加息预期、时点提醒与跨资产影响", system_prompt)
+        self.assertIn("股市、债市、贵金属、大宗商品、能源", system_prompt)
+        self.assertIn("第3.1节", user_prompt)
 
 
 class OgeDisclosureFetcherTest(unittest.TestCase):
@@ -1037,7 +1580,11 @@ class MobileReportStorageTest(unittest.TestCase):
             desktop_content = desktop_report.read_text(encoding="utf-8")
 
             self.assertIn("# 全球新闻分析报告（移动版）", content)
-            self.assertIn("> 数据概览：新闻 50 篇；大宗商品 8 项；市场行情 19 项；宏观指标 4 项", content)
+            self.assertIn(
+                "> 数据概览：新闻 50 篇；大宗商品 8 项；市场行情 19 项；宏观指标 4 项",
+                content,
+            )
+            self.assertIn("A股五问 N/A/5", content)
             self.assertIn("#### 行业：科技", content)
             self.assertIn("- **当前状态：** 回调", content)
             self.assertIn(
@@ -1103,6 +1650,8 @@ class IndustryReportPromptTest(unittest.TestCase):
         self.assertIn("A股：行业趋势与科技急跌预警", prompt)
         self.assertIn("美股：行业与风险偏好", prompt)
         self.assertIn("科技急跌风险监测", prompt)
+        self.assertIn("4.3 大跌后五问评分与配置建议", prompt)
+        self.assertIn("不得把总分写成已确认底部或满仓信号", prompt)
         self.assertIn("美国政治热点与全球传导", prompt)
         self.assertIn("证据不足", prompt)
         self.assertIn("已提供的美国科技公司个股行情", prompt)

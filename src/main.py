@@ -16,6 +16,10 @@ from commodity_fetcher import CommodityFetcher
 from market_data_fetcher import MarketDataFetcher
 from macro_fetcher import MacroFetcher
 from oge_disclosure_fetcher import OgeDisclosureFetcher
+from ashare_crash_fetcher import AshareCrashFetcher
+from ashare_crash_signals import evaluate_ashare_crash
+from fed_rate_outlook import FedRateOutlookFetcher, evaluate_fed_rate_outlook
+from gold_signals import evaluate_gold_signals
 from sentiment_fetcher import SentimentFetcher
 from llm_analyzer import LLMAnalyzer
 from email_sender import EmailSender
@@ -55,6 +59,8 @@ class NewsAnalyzerApp:
             self.market_data_fetcher = MarketDataFetcher(self.config)
             self.macro_fetcher = MacroFetcher(self.config)
             self.oge_disclosure_fetcher = OgeDisclosureFetcher(self.config)
+            self.ashare_crash_fetcher = AshareCrashFetcher(self.config)
+            self.fed_outlook_fetcher = FedRateOutlookFetcher(self.config)
             self.sentiment_fetcher = SentimentFetcher(self.config)
             self.analyzer = LLMAnalyzer(self.config)
             self.email_sender = EmailSender(self.config)
@@ -110,6 +116,47 @@ class NewsAnalyzerApp:
             logger.info("步骤 1.7/5: 汇总行业舆情...")
             sentiment_data = self.sentiment_fetcher.fetch(articles, market_data)
 
+            # 1.72 A股大跌五问：融资/估值采集与评分
+            logger.info("步骤 1.72/5: 评估 A 股大跌五问评分...")
+            crash_inputs = self.ashare_crash_fetcher.fetch_inputs()
+            gold_signal_snapshot = evaluate_gold_signals(
+                commodity_data,
+                macro_data,
+                self.config.get("gold_signals", {}),
+            )
+            ashare_crash_assessment = evaluate_ashare_crash(
+                market_data=market_data,
+                crash_inputs=crash_inputs,
+                macro_data=macro_data,
+                gold_signals=gold_signal_snapshot,
+                config=self.config.get("ashare_crash_assessment", {}),
+            )
+            logger.info(
+                "A股五问总分 %.1f/%s，操作倾向：%s",
+                ashare_crash_assessment.get("total_score", 0),
+                ashare_crash_assessment.get("max_score", 5),
+                ashare_crash_assessment.get("action_bias", ""),
+            )
+
+            # 1.73 美联储利率路径预期与 FOMC 时点提醒（单源失败不中断日报）
+            logger.info("步骤 1.73/5: 评估美联储加息预期与会议时点...")
+            try:
+                fed_inputs = self.fed_outlook_fetcher.fetch_inputs(articles)
+                fed_rate_outlook = evaluate_fed_rate_outlook(
+                    fed_inputs, self.config.get("fed_rate_outlook", {})
+                )
+                next_meeting = fed_rate_outlook.get("next_meeting") or {}
+                logger.info(
+                    "美联储：%s；下次决议日 %s（%s 天后，提醒级别 %s）",
+                    (fed_rate_outlook.get("lean") or {}).get("label", "未知"),
+                    next_meeting.get("decision_date", "缺失"),
+                    next_meeting.get("days_until", "N/A"),
+                    next_meeting.get("alert_level", "N/A"),
+                )
+            except Exception as exc:
+                logger.warning("美联储加息预期评估失败，已降级跳过: %s", exc)
+                fed_rate_outlook = {}
+
             # 1.75 抓取特朗普 OGE 官方交易与年度持仓披露
             logger.info("步骤 1.75/5: 抓取特朗普 OGE 官方财务披露...")
             disclosure_data = (
@@ -126,7 +173,11 @@ class NewsAnalyzerApp:
             logger.info("步骤 2/5: 保存新闻缓存...")
             self.storage.save_news_cache(articles)
             self.storage.save_market_cache(
-                market_data, sentiment_data, disclosure_data
+                market_data,
+                sentiment_data,
+                disclosure_data,
+                ashare_crash_assessment,
+                fed_rate_outlook,
             )
 
             # 2.5 加载配置的历史新闻窗口（用于黑天鹅对比分析）
@@ -151,6 +202,8 @@ class NewsAnalyzerApp:
                 sentiment_data=sentiment_data,
                 macro_data=macro_data,
                 disclosure_data=disclosure_data,
+                ashare_crash_assessment=ashare_crash_assessment,
+                fed_rate_outlook=fed_rate_outlook,
             )
             
             if not analysis_result or not analysis_result.get('analysis'):
