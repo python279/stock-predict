@@ -209,6 +209,26 @@ llm:
   max_retries: 1
 ```
 
+#### 推荐：GrooRoute 多模型 API（推广链接）
+
+不想分别注册各家模型账号，可以试试 [GrooRoute](https://grooroute.com/sign-up?aff=AkOj)：一个 API Key 即可调用 GPT、Claude、Gemini、DeepSeek 等多种模型，按量付费。
+
+**[点击这里注册并充值，查看当前优惠](https://grooroute.com/sign-up?aff=AkOj)**
+
+```yaml
+llm:
+  provider: "openai-compatible"
+  api_key: "your-grooroute-api-key"
+  model: "控制台中显示的模型名称"
+  base_url: "https://grooroute.com/v1"
+  max_tokens: 8000
+  temperature: 0.7
+  timeout_seconds: 1800
+  max_retries: 1
+```
+
+> 说明：以上为作者的推荐链接，你通过它注册并充值，作者可能获得返利。价格与优惠活动以官网实时信息为准。GrooRoute 是第三方中转服务，并非模型厂商官方接口，请求内容会经过其服务器，请勿发送敏感信息，建议先小额充值试用。
+
 ### 步骤 4: 配置News API（可选）
 
 访问 https://newsapi.org 注册获取免费 API Key（100 次/天）：
